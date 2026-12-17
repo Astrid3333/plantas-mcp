@@ -2,6 +2,12 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+import datetime
+import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
 import requests
 
 from mcp.server.fastmcp import FastMCP
@@ -249,6 +255,189 @@ def encyclopedia_entry(name: str) -> dict[str, Any]:
         entry["known_compounds"] = {"error": str(e)}
 
     return entry
+
+
+# ---------------------------------------------------------------------------
+# Identificacion por foto (Pl@ntNet, requiere API key)
+# ---------------------------------------------------------------------------
+
+
+def _plantnet_key() -> str:
+    key = os.environ.get("PLANTNET_API_KEY", "").strip()
+    path = Path.home() / ".config/plantas-mcp/plantnet.key"
+    if not key and path.is_file():
+        key = path.read_text().strip()
+    if not key:
+        raise RuntimeError(f"Falta la API key de Pl@ntNet (variable PLANTNET_API_KEY o archivo {path}).")
+    return key
+
+
+@mcp.tool()
+def identify_plant(image_path: str, organ: str = "auto", limit: int = 5) -> dict[str, Any]:
+    """Identifica una planta desde una foto local (JPG/PNG) con Pl@ntNet.
+    organ: auto, leaf, flower, fruit o bark. El resultado es orientativo: no
+    usarlo para decidir si una planta es comestible o medicinal."""
+    path = Path(image_path).expanduser()
+    if not path.is_file():
+        raise RuntimeError(f"No existe la imagen: {path}")
+    key = _plantnet_key()
+    with path.open("rb") as f:
+        try:
+            resp = requests.post(
+                "https://my-api.plantnet.org/v2/identify/all",
+                params={"api-key": key, "lang": "es", "nb-results": limit},
+                files=[("images", (path.name, f))],
+                data={"organs": organ},
+                headers=_HEADERS,
+                timeout=60,
+            )
+        except requests.RequestException as e:
+            # sin el texto original: la URL incluye la API key
+            raise RuntimeError(f"No se pudo conectar con Pl@ntNet ({type(e).__name__}).") from None
+    if resp.status_code == 404:
+        return {"image": str(path), "results": [], "note": "Pl@ntNet no reconocio ninguna especie."}
+    if not resp.ok:
+        raise RuntimeError(f"Pl@ntNet respondio {resp.status_code}: {resp.text[:200]}")
+    data = resp.json()
+    results = [
+        {
+            "scientific_name": r["species"].get("scientificNameWithoutAuthor"),
+            "common_names": r["species"].get("commonNames", []),
+            "family": r["species"].get("family", {}).get("scientificNameWithoutAuthor"),
+            "score": round(r.get("score", 0), 3),
+        }
+        for r in data.get("results", [])[:limit]
+    ]
+    return {"image": str(path), "results": results,
+            "remaining_requests": data.get("remainingIdentificationRequests")}
+
+
+# ---------------------------------------------------------------------------
+# GBIF: zona, fenologia, nombres, conservacion y fotos
+# ---------------------------------------------------------------------------
+
+
+def _taxon_key(scientific_name: str) -> int:
+    match = _get(f"{_GBIF_BASE}/species/match", params={"name": scientific_name, "kingdom": "Plantae"})
+    if match.get("matchType") in (None, "NONE", "HIGHERRANK") or not match.get("usageKey"):
+        raise RuntimeError(f"GBIF no encontro la especie '{scientific_name}'.")
+    return match["usageKey"]
+
+
+@mcp.tool()
+def plants_near(lat: float = -42.48, lon: float = -73.76, radius_km: float = 10, limit: int = 20) -> dict[str, Any]:
+    """Especies de plantas con mas registros en GBIF cerca de un punto
+    (por defecto Castro, Chiloe). Incluye nativas e introducidas."""
+    data = _get(
+        f"{_GBIF_BASE}/occurrence/search",
+        params={"taxonKey": 6, "geoDistance": f"{lat},{lon},{radius_km}km", "limit": 0,
+                "facet": "speciesKey", "facetLimit": limit},
+    )
+    facets = data.get("facets") or [{}]
+    species = []
+    for c in facets[0].get("counts", []):
+        info = _get(f"{_GBIF_BASE}/species/{c['name']}")
+        species.append({"scientific_name": info.get("canonicalName"), "family": info.get("family"),
+                        "n_records": c["count"]})
+    return {"lat": lat, "lon": lon, "radius_km": radius_km, "species": species}
+
+
+@mcp.tool()
+def species_phenology(scientific_name: str, country: str = "CL") -> dict[str, Any]:
+    """Registros GBIF por mes en un pais. Refleja cuando se observa la especie,
+    no necesariamente cuando florece o fructifica."""
+    data = _get(
+        f"{_GBIF_BASE}/occurrence/search",
+        params={"taxonKey": _taxon_key(scientific_name), "country": country, "limit": 0,
+                "facet": "month", "facetLimit": 12},
+    )
+    facets = data.get("facets") or [{}]
+    counts = {int(c["name"]): c["count"] for c in facets[0].get("counts", [])}
+    return {"scientific_name": scientific_name, "country": country,
+            "records_by_month": {m: counts.get(m, 0) for m in range(1, 13)}}
+
+
+@mcp.tool()
+def common_names(scientific_name: str, lang: str = "spa") -> dict[str, Any]:
+    """Nombres comunes de una especie segun GBIF (lang: spa, eng, etc.)."""
+    data = _get(f"{_GBIF_BASE}/species/{_taxon_key(scientific_name)}/vernacularNames", params={"limit": 200})
+    names = sorted({r["vernacularName"] for r in data.get("results", []) if r.get("language") == lang})
+    return {"scientific_name": scientific_name, "lang": lang, "names": names}
+
+
+@mcp.tool()
+def conservation_status(scientific_name: str) -> dict[str, Any]:
+    """Categoria global de la Lista Roja UICN (via GBIF). No reemplaza la
+    clasificacion oficial chilena (RCE)."""
+    key = _taxon_key(scientific_name)
+    resp = requests.get(f"{_GBIF_BASE}/species/{key}/iucnRedListCategory", headers=_HEADERS, timeout=_TIMEOUT)
+    if resp.status_code in (204, 404):
+        return {"scientific_name": scientific_name, "category": None, "note": "Sin evaluacion UICN en GBIF."}
+    resp.raise_for_status()
+    data = resp.json()
+    return {"scientific_name": scientific_name, "category": data.get("category"), "code": data.get("code")}
+
+
+@mcp.tool()
+def species_images(scientific_name: str, limit: int = 5, country: str = "CL") -> dict[str, Any]:
+    """Enlaces a fotos de registros GBIF de una especie, con su licencia."""
+    data = _get(
+        f"{_GBIF_BASE}/occurrence/search",
+        params={"taxonKey": _taxon_key(scientific_name), "country": country,
+                "mediaType": "StillImage", "limit": limit},
+    )
+    images = []
+    for occ in data.get("results", []):
+        for m in occ.get("media", []):
+            if m.get("identifier"):
+                images.append({"url": m["identifier"], "license": m.get("license"),
+                               "author": m.get("rightsHolder")})
+                break
+    return {"scientific_name": scientific_name, "images": images}
+
+
+# ---------------------------------------------------------------------------
+# Cuaderno de campo local (SQLite)
+# ---------------------------------------------------------------------------
+
+_DB_PATH = Path.home() / ".local/share/plantas-mcp/observaciones.db"
+
+
+def _db() -> sqlite3.Connection:
+    _DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(_DB_PATH)
+    con.row_factory = sqlite3.Row
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS observaciones (id INTEGER PRIMARY KEY, fecha TEXT, "
+        "especie TEXT, lugar TEXT, lat REAL, lon REAL, notas TEXT, foto TEXT)"
+    )
+    return con
+
+
+@mcp.tool()
+def add_observation(species: str, place: str = "", notes: str = "", lat: Optional[float] = None,
+                    lon: Optional[float] = None, photo_path: str = "", date: str = "") -> dict[str, Any]:
+    """Guarda una observacion en el cuaderno de campo local (fecha AAAA-MM-DD,
+    por defecto hoy)."""
+    fecha = date or datetime.date.today().isoformat()
+    with closing(_db()) as con, con:
+        cur = con.execute(
+            "INSERT INTO observaciones (fecha, especie, lugar, lat, lon, notas, foto) VALUES (?,?,?,?,?,?,?)",
+            (fecha, species, place, lat, lon, notes, photo_path),
+        )
+    return {"id": cur.lastrowid, "date": fecha, "species": species}
+
+
+@mcp.tool()
+def list_observations(search: str = "", limit: int = 50) -> dict[str, Any]:
+    """Lista observaciones guardadas, filtrando por especie, lugar o notas."""
+    q = f"%{search}%"
+    with closing(_db()) as con:
+        rows = con.execute(
+            "SELECT * FROM observaciones WHERE especie LIKE ? OR lugar LIKE ? OR notas LIKE ? "
+            "ORDER BY fecha DESC, id DESC LIMIT ?", (q, q, q, limit),
+        ).fetchall()
+    return {"n": len(rows), "observations": [dict(r) for r in rows]}
 
 
 if __name__ == "__main__":
