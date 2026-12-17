@@ -193,7 +193,7 @@ def species_known_compounds(scientific_name: str, limit: int = 25) -> dict[str, 
       {{ ?taxon wdt:P527 ?compound . }}
       UNION
       {{ ?compound wdt:P703 ?taxon . }}
-      ?compound wdt:P31/wdt:P279* wd:Q11173 .
+      ?compound wdt:P235 ?inchikey .
       SERVICE wikibase:label {{ bd:serviceParam wikibase:language "es,en". }}
     }} LIMIT {limit}
     """
@@ -201,7 +201,7 @@ def species_known_compounds(scientific_name: str, limit: int = 25) -> dict[str, 
         _WIKIDATA_SPARQL,
         params={"query": query, "format": "json"},
         headers=_HEADERS,
-        timeout=_TIMEOUT,
+        timeout=60,
     )
     resp.raise_for_status()
     bindings = resp.json().get("results", {}).get("bindings", [])
@@ -228,7 +228,7 @@ def encyclopedia_entry(name: str) -> dict[str, Any]:
 
     try:
         entry["taxonomy"] = species_taxonomy(name)
-        canonical = entry["taxonomy"].get("scientific_name", name)
+        canonical = entry["taxonomy"].get("species") or name
     except Exception as e:
         entry["taxonomy"] = {"error": str(e)}
         canonical = name
